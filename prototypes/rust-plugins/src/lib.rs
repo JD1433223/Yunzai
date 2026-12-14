@@ -32,6 +32,8 @@ const MAX_PER_CONNECTION: usize = 16;
 const MAX_SEEN: usize = 4096;
 const MAX_CHATS: usize = 256;
 const MAX_TURNS: usize = 6;
+const MAX_AMBIENT: usize = 8;
+const AMBIENT_LIFETIME: Duration = Duration::from_secs(1800);
 const MAX_PROMPT: usize = 4096;
 const MAX_ANSWER: usize = 4096;
 const FRAME_LIMIT: usize = 64 * 1024;
@@ -60,43 +62,97 @@ pub struct Invocation {
     pub scope: Scope,
     pub sender: u64,
     pub prompt: String,
+    pub sender_name: String,
+    pub trigger: Trigger,
     pub history: Vec<Turn>,
+    pub ambient: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trigger {
+    Explicit,
+    Mention,
+    Keyword,
+    Private,
+    Passive,
+    Summary,
+    Review,
+    Admin,
+}
+
+pub struct Incoming<'a> {
+    pub scope: Scope,
+    pub sender: u64,
+    pub text: &'a str,
+    pub mentioned: bool,
 }
 
 #[derive(Debug)]
 pub struct PluginError;
+
+pub trait TurnStore: Send + Sync {
+    /// Return the most recent turns, in chronological order.
+    fn load(&self, scope: Scope, command: &str, limit: usize) -> Result<Vec<Turn>, PluginError>;
+    fn append(&self, scope: Scope, command: &str, turn: &Turn) -> Result<(), PluginError>;
+}
 
 /// In-process Rust plugins register one explicit command each. There is no
 /// stable dynamic-library ABI and no execution of Node plugin code.
 pub trait Plugin: Send + Sync {
     fn command(&self) -> &'static str;
     fn respond(&self, invocation: Invocation) -> BoxFuture<'_, Result<String, PluginError>>;
+    fn select<'a>(&self, incoming: &Incoming<'a>) -> Option<(Trigger, &'a str)> {
+        let (command, prompt) = incoming.text.trim().split_once(char::is_whitespace)?;
+        (command == self.command()).then_some((Trigger::Explicit, prompt.trim()))
+    }
+    fn observe(&self, _incoming: &Incoming<'_>) -> bool {
+        false
+    }
+
+    fn process(
+        &self,
+        invocation: Invocation,
+    ) -> BoxFuture<'_, Result<Option<String>, PluginError>> {
+        Box::pin(async move { self.respond(invocation).await.map(Some) })
+    }
 }
 
 pub struct Host {
     plugins: HashMap<&'static str, Arc<dyn Plugin>>,
+    turn_store: Option<Arc<dyn TurnStore>>,
     state: Arc<Mutex<State>>,
     echo: AtomicU64,
     token: Option<String>,
     plugin_timeout: Duration,
     allowed_chats: Option<HashSet<Chat>>,
+    allowed_bot: Option<u64>,
 }
 
 impl Host {
     pub fn new(token: Option<String>) -> Self {
         Self {
             plugins: HashMap::new(),
+            turn_store: None,
             state: Default::default(),
             echo: AtomicU64::new(0),
             token,
             plugin_timeout: Duration::from_secs(15),
             allowed_chats: None,
+            allowed_bot: None,
         }
     }
 
     pub fn with_plugin_timeout(mut self, duration: Duration) -> Self {
         self.plugin_timeout = duration;
         self
+    }
+
+    pub fn set_turn_store(&mut self, store: Arc<dyn TurnStore>) {
+        self.turn_store = Some(store);
+    }
+
+    pub fn restrict_to_bot(&mut self, bot: u64) {
+        self.allowed_bot = Some(bot);
     }
 
     pub fn restrict_to(&mut self, chats: HashSet<Chat>) {
@@ -191,6 +247,11 @@ impl Host {
                             return Err(rejection(StatusCode::BAD_REQUEST));
                         }
                     }
+                    if let (Some(seen), Some(allowed)) = (bot_id, self.allowed_bot) {
+                        if seen != allowed {
+                            return Err(rejection(StatusCode::FORBIDDEN));
+                        }
+                    }
                     Ok(response)
                 },
                 Some(config),
@@ -224,7 +285,15 @@ impl Host {
                     if let Some(echo) = data["echo"].as_str() {
                         if let Some(reply) = pending.remove(echo) {
                             if reply.deadline > Instant::now() && data["status"] == "ok" && data["retcode"].as_i64() == Some(0) {
-                                if let Some(turn) = reply.turn { reply.lease.record(turn); }
+                                if let Some(turn) = reply.turn {
+                                    reply.lease.record(turn.clone());
+                                    if let Some(store) = self.turn_store.clone() {
+                                        let (scope, command) = reply.lease.key;
+                                        if !matches!(tokio::task::spawn_blocking(move || store.append(scope, command, &turn)).await, Ok(Ok(()))) {
+                                            eprintln!("native plugin: could not persist acknowledged turn");
+                                        }
+                                    }
+                                }
                             } else {
                                 eprintln!("native plugin: send_msg was not acknowledged successfully");
                             }
@@ -238,32 +307,72 @@ impl Host {
                     }
                     if jobs.len() + pending.len() >= MAX_PER_CONNECTION { continue; }
                     let Some(event) = Event::parse(&data) else { continue };
-                    if bot_id.is_some_and(|id| id != event.scope.bot) { continue; }
+                    if bot_id.is_some_and(|id| id != event.scope.bot) ||
+                        self.allowed_bot.is_some_and(|id| id != event.scope.bot) { continue; }
                     bot_id = Some(event.scope.bot);
                     if self.allowed_chats.as_ref().is_some_and(|chats| !chats.contains(&event.scope.chat)) { continue; }
-                    let Some((command, prompt)) = event.text.trim().split_once(char::is_whitespace) else { continue };
-                    let prompt = prompt.trim();
+                    let incoming = Incoming {
+                        scope: event.scope, sender: event.sender, text: &event.text, mentioned: event.mentioned,
+                    };
+                    let explicit = incoming.text.split_whitespace().next().and_then(|cmd| self.plugins.get(cmd));
+                    let selected = if let Some(plugin) = explicit {
+                        plugin.select(&incoming).map(|selection| (plugin, selection))
+                    } else {
+                        // A passive route may coexist with other plugins, without producing two replies.
+                        self.plugins.values().filter_map(|plugin| plugin.select(&incoming)
+                            .map(|selection| (plugin, selection))).min_by_key(|(plugin, _)| plugin.command())
+                    };
+                    let ambient = if let Some((plugin, _)) = selected {
+                        self.state.lock().unwrap().ambient((event.scope, plugin.command()))
+                    } else { Vec::new() };
+                    for plugin in self.plugins.values() {
+                        if plugin.observe(&incoming) {
+                            let text = format!("{}: {}", event.sender_name, event.text.trim());
+                            self.state.lock().unwrap().observe((event.scope, plugin.command()), event.id, truncate(text, 1500));
+                        }
+                    }
+                    let Some((plugin, (trigger, prompt))) = selected else { continue };
                     if prompt.is_empty() || prompt.len() > MAX_PROMPT { continue; }
-                    let Some(plugin) = self.plugins.get(command).cloned() else { continue };
-                    let Some((lease, history)) = Lease::start(&self.state, event.scope, plugin.command(), event.id) else { continue };
-                    let invocation = Invocation { scope: event.scope, sender: event.sender, prompt: prompt.to_owned(), history };
+                    let command = plugin.command();
+                    let Some((lease, history)) = Lease::start(&self.state, event.scope, command, event.id) else { continue };
+                    let mut invocation = Invocation {
+                        scope: event.scope, sender: event.sender, sender_name: event.sender_name,
+                        prompt: prompt.to_owned(), history, trigger, ambient,
+                    };
+                    let plugin = plugin.clone();
+                    let store = self.turn_store.clone();
                     let deadline = self.plugin_timeout;
                     jobs.spawn(async move {
                         let prompt = invocation.prompt.clone();
-                        let result = timeout(deadline, plugin.respond(invocation)).await;
-                        let (answer, turn) = match result {
-                            Ok(Ok(output)) if !output.trim().is_empty() => {
-                                let answer = truncate(output, MAX_ANSWER);
-                                let turn = Turn { prompt, answer: answer.clone() };
-                                (answer, Some(turn))
+                        let result = timeout(deadline, async {
+                            if let Some(store) = store {
+                                let scope = invocation.scope;
+                                if let Ok(Ok(history)) = tokio::task::spawn_blocking(move || store.load(scope, command, MAX_TURNS)).await {
+                                    let offset = history.len().saturating_sub(MAX_TURNS);
+                                    invocation.history = history.into_iter().skip(offset).map(|turn| Turn {
+                                        prompt: truncate(turn.prompt, MAX_PROMPT), answer: truncate(turn.answer, MAX_ANSWER),
+                                    }).collect();
+                                }
                             }
-                            Err(_) => ("AI 响应超时，请稍后再试。".to_owned(), None),
-                            _ => ("AI 暂时无法回复，请稍后再试。".to_owned(), None),
+                            plugin.process(invocation).await
+                        }).await;
+                        let visible_failure = !matches!(trigger, Trigger::Passive);
+                        let (answer, turn) = match result {
+                            Ok(Ok(Some(output))) if !output.trim().is_empty() => {
+                                let answer = truncate(output, MAX_ANSWER);
+                                let turn = (trigger != Trigger::Admin).then(|| Turn { prompt, answer: answer.clone() });
+                                (Some(answer), turn)
+                            }
+                            Ok(Ok(_)) => (None, None),
+                            Err(_) if visible_failure => (Some("AI 响应超时，请稍后再试。".to_owned()), None),
+                            _ if visible_failure => (Some("AI 暂时无法回复，请稍后再试。".to_owned()), None),
+                            _ => (None, None),
                         };
                         (lease, answer, turn)
                     });
                 }
                 Some(Ok((lease, answer, turn))) = jobs.join_next(), if !jobs.is_empty() => {
+                    let Some(answer) = answer else { continue };
                     let echo = format!("rust-{}", self.echo.fetch_add(1, Ordering::Relaxed));
                     let mut params = json!({ "message": [{"type": "text", "data": {"text": answer}}] });
                     match lease.key.0.chat {
@@ -323,6 +432,8 @@ struct Event {
     sender: u64,
     id: i64,
     text: String,
+    sender_name: String,
+    mentioned: bool,
 }
 
 impl Event {
@@ -344,20 +455,29 @@ impl Event {
             _ => return None,
         };
         let message = &data["message"];
+        let mut mentioned = false;
         let text = match message.as_str() {
             Some(text) if !text.contains("[CQ:") => text.to_owned(),
             Some(_) => return None,
             None => {
                 let mut text = String::new();
                 for segment in message.as_array()? {
-                    if segment["type"] != "text" {
-                        return None;
+                    match segment["type"].as_str() {
+                        Some("text") => text.push_str(segment["data"]["text"].as_str()?),
+                        Some("at") if id(&segment["data"]["qq"]) == Some(bot) => mentioned = true,
+                        _ => return None,
                     }
-                    text.push_str(segment["data"]["text"].as_str()?);
                 }
                 text
             }
         };
+        let sender_data = &data["sender"];
+        let sender_name = sender_data["card"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| sender_data["nickname"].as_str())
+            .map(|name| truncate(name.to_owned(), 80))
+            .unwrap_or_else(|| sender.to_string());
         let id = data["message_id"]
             .as_i64()
             .or_else(|| data["message_id"].as_str()?.parse().ok())?;
@@ -366,6 +486,8 @@ impl Event {
             sender,
             id,
             text,
+            sender_name,
+            mentioned,
         })
     }
 }
@@ -380,6 +502,48 @@ struct State {
     busy: HashSet<Conversation>,
     seen: HashSet<SeenMessage>,
     seen_order: VecDeque<SeenMessage>,
+    ambient: HashMap<Conversation, VecDeque<Observed>>,
+    ambient_order: VecDeque<Conversation>,
+}
+
+struct Observed {
+    id: i64,
+    seen: Instant,
+    text: String,
+}
+
+impl State {
+    fn ambient(&self, scope: Conversation) -> Vec<String> {
+        self.ambient
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.seen.elapsed() < AMBIENT_LIFETIME)
+            .map(|item| item.text.clone())
+            .collect()
+    }
+
+    fn observe(&mut self, scope: Conversation, id: i64, text: String) {
+        if let Some(index) = self.ambient_order.iter().position(|key| *key == scope) {
+            self.ambient_order.remove(index);
+        } else if self.ambient_order.len() == MAX_CHATS {
+            let oldest = self.ambient_order.pop_front().unwrap();
+            self.ambient.remove(&oldest);
+        }
+        self.ambient_order.push_back(scope);
+        let recent = self.ambient.entry(scope).or_default();
+        if recent.iter().any(|item| item.id == id) {
+            return;
+        }
+        if recent.len() == MAX_AMBIENT {
+            recent.pop_front();
+        }
+        recent.push_back(Observed {
+            id,
+            seen: Instant::now(),
+            text,
+        });
+    }
 }
 
 struct Lease {
@@ -453,3 +617,7 @@ struct Pending {
 }
 
 pub mod ai_chat;
+pub mod ai_policy;
+mod knowledge;
+pub mod legacy;
+pub mod snapshot;

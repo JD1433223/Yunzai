@@ -1,8 +1,10 @@
-use std::{collections::HashSet, env, io, net::SocketAddr};
+use std::{collections::HashSet, env, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use trss_rust_plugins::{
     Chat, Host,
-    ai_chat::{AiChat, Fake},
+    ai_chat::{AiChat, Fake, Provider},
+    ai_policy::Policy,
+    legacy::LegacyStore,
 };
 
 fn invalid(message: &'static str) -> io::Error {
@@ -38,6 +40,57 @@ fn read_chats() -> io::Result<Option<HashSet<Chat>>> {
     Ok(present.then_some(chats))
 }
 
+fn read_policy() -> io::Result<Policy> {
+    let engaged = match env::var("RUST_AI_ENGAGEMENT").as_deref() {
+        Ok("legacy") => true,
+        Ok("explicit") | Err(env::VarError::NotPresent) => false,
+        _ => return Err(invalid("RUST_AI_ENGAGEMENT must be explicit or legacy")),
+    };
+    let admins = match env::var("RUST_AI_ADMINS") {
+        Ok(value) if !value.trim().is_empty() => value
+            .split(',')
+            .map(|id| {
+                id.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&id| id != 0)
+                    .ok_or_else(|| invalid("invalid RUST_AI_ADMINS"))
+            })
+            .collect::<io::Result<_>>()?,
+        Ok(_) | Err(env::VarError::NotPresent) => HashSet::new(),
+        Err(_) => return Err(invalid("invalid RUST_AI_ADMINS")),
+    };
+    let offset = match env::var("RUST_AI_UTC_OFFSET_MINUTES") {
+        Ok(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|value| (-720..=840).contains(value))
+            .ok_or_else(|| invalid("invalid RUST_AI_UTC_OFFSET_MINUTES"))?,
+        Err(env::VarError::NotPresent) => 480,
+        Err(_) => return Err(invalid("invalid RUST_AI_UTC_OFFSET_MINUTES")),
+    };
+    if let Some(path) = env::var_os("RUST_AI_LEGACY_CONFIG") {
+        Policy::from_legacy_file(Path::new(&path), engaged, admins, offset)
+    } else if let Some(path) = env::var_os("RUST_AI_LEGACY_SNAPSHOT") {
+        Policy::from_snapshot(Path::new(&path), engaged, admins, offset)
+    } else {
+        Ok(Policy::default_with(engaged, admins, offset))
+    }
+}
+
+fn register_chat(
+    host: &mut Host,
+    provider: impl Provider + 'static,
+    policy: Policy,
+    legacy: Option<Arc<LegacyStore>>,
+) -> io::Result<()> {
+    let mut chat = AiChat::new(provider).with_policy(policy);
+    if let Some(store) = legacy {
+        chat = chat.with_memory(store);
+    }
+    host.register(chat)
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let bind: SocketAddr = env::var("RUST_PLUGINS_BIND")
@@ -63,14 +116,36 @@ async fn main() -> io::Result<()> {
         }
     };
     let authenticated = token.is_some();
-    let mut host = Host::new(token);
+    let plugin_timeout = match env::var("RUST_AI_TIMEOUT_SECS") {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (1..=120).contains(value))
+            .ok_or_else(|| invalid("RUST_AI_TIMEOUT_SECS must be 1..=120"))?,
+        Err(env::VarError::NotPresent) => 15,
+        Err(_) => return Err(invalid("invalid RUST_AI_TIMEOUT_SECS")),
+    };
+    let mut host = Host::new(token).with_plugin_timeout(Duration::from_secs(plugin_timeout));
     let allowed = read_chats()?;
     let has_allowed = allowed.as_ref().is_some_and(|chats| !chats.is_empty());
     if let Some(chats) = allowed {
         host.restrict_to(chats);
     }
+    if env::var_os("RUST_AI_LEGACY_SNAPSHOT").is_some() && (!authenticated || !has_allowed) {
+        return Err(invalid(
+            "a legacy snapshot requires RUST_PLUGINS_TOKEN and an explicit group/user allowlist",
+        ));
+    }
+    let legacy = LegacyStore::from_env()?.map(Arc::new);
+    if let Some(store) = legacy.clone() {
+        host.restrict_to_bot(store.bot());
+        host.set_turn_store(store);
+    }
+    let policy = read_policy()?;
     match env::var("RUST_AI_PROVIDER").as_deref() {
-        Ok("fake") | Err(env::VarError::NotPresent) => host.register(AiChat(Fake))?,
+        Ok("fake") | Err(env::VarError::NotPresent) => {
+            register_chat(&mut host, Fake, policy, legacy)?
+        }
         Ok("openai") => {
             if !authenticated {
                 return Err(invalid("openai requires RUST_PLUGINS_TOKEN"));
@@ -89,7 +164,41 @@ async fn main() -> io::Result<()> {
                     required("RUST_AI_OPENAI_KEY")?,
                 )
                 .map_err(|_| invalid("invalid OpenAI-compatible provider settings"))?;
-                host.register(AiChat(provider))?;
+                let mut providers = vec![provider];
+                match env::var("RUST_AI_OPENAI_FALLBACKS") {
+                    Ok(json) => {
+                        if json.len() > 8192 {
+                            return Err(invalid("RUST_AI_OPENAI_FALLBACKS is too large"));
+                        }
+                        let list: Vec<serde_json::Value> = serde_json::from_str(&json)
+                            .map_err(|_| invalid("invalid RUST_AI_OPENAI_FALLBACKS"))?;
+                        if list.len() > 2 {
+                            return Err(invalid("at most 2 fallback providers are supported"));
+                        }
+                        for value in list {
+                            let field = |name: &'static str| {
+                                value[name].as_str().ok_or_else(|| {
+                                    invalid("fallback must have endpoint, model and key")
+                                })
+                            };
+                            let alternate = trss_rust_plugins::ai_chat::OpenAi::new(
+                                field("endpoint")?,
+                                field("model")?.to_owned(),
+                                field("key")?.to_owned(),
+                            )
+                            .map_err(|_| invalid("invalid fallback provider settings"))?;
+                            providers.push(alternate);
+                        }
+                    }
+                    Err(env::VarError::NotPresent) => {}
+                    Err(_) => return Err(invalid("invalid RUST_AI_OPENAI_FALLBACKS")),
+                }
+                register_chat(
+                    &mut host,
+                    trss_rust_plugins::ai_chat::Fallback(providers),
+                    policy,
+                    legacy,
+                )?;
             }
             #[cfg(not(feature = "openai"))]
             return Err(invalid(

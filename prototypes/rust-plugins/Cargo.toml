@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-only"
 publish = false
+default-run = "trss-rust-plugins"
 
 [dependencies]
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
@@ -13,6 +14,9 @@ subtle = "2.6.1"
 tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+serde_yaml = "0.9"
+regex = "1"
 
 [features]
 openai = ["dep:reqwest"]
